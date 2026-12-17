@@ -1,0 +1,261 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function withinSessionAge() {
+      return signedIn()
+        && request.auth.token.auth_time is int
+        && request.time.toMillis() < request.auth.token.auth_time * 1000 + 3600000;
+    }
+
+    function tokenIsCurrent(roleData) {
+      return !roleData.keys().hasAny(['sessionValidAfter'])
+        || request.auth.token.auth_time * 1000 > roleData.sessionValidAfter.toMillis();
+    }
+
+    function isAdmin() {
+      let adminPath = /databases/$(database)/documents/admins/$(request.auth.uid);
+      return withinSessionAge()
+        && exists(adminPath)
+        && tokenIsCurrent(get(adminPath).data);
+    }
+
+    function isActiveJudge() {
+      let judgePath = /databases/$(database)/documents/judges/$(request.auth.uid);
+      return withinSessionAge()
+        && exists(judgePath)
+        && get(judgePath).data.active == true
+        && tokenIsCurrent(get(judgePath).data);
+    }
+
+    function stageAllowed(stage) {
+      let judge = get(/databases/$(database)/documents/judges/$(request.auth.uid)).data;
+      let assignedStage = judge.get('assignedStage', '');
+      return assignedStage in ['Both', 'Stage 1', 'Stage 2']
+        && (assignedStage == 'Both'
+        || (stage == 1 && assignedStage == 'Stage 1')
+        || (stage == 2 && assignedStage == 'Stage 2'));
+    }
+
+    function validJudgeProfile() {
+      return request.resource.data.keys().hasOnly([
+          'id', 'uid', 'firstName', 'lastName', 'fullName', 'designation',
+          'department', 'assignedStage', 'active', 'assignedVenue',
+          'defaultVenueId', 'teamLimit', 'assignedModule', 'sessionValidAfter'
+        ])
+        && request.resource.data.assignedStage in ['Both', 'Stage 1', 'Stage 2']
+        && request.resource.data.active is bool
+        && (!request.resource.data.keys().hasAny(['sessionValidAfter'])
+          || request.resource.data.sessionValidAfter is timestamp);
+    }
+
+    function stageIsOpen(stage) {
+      let event = get(/databases/$(database)/documents/config/judging).data;
+      return stage == 1
+        ? event.get('stage1Open', false) == true
+        : event.get('stage2Unlocked', false) == true;
+    }
+
+    function stage1EvaluationPath(teamId) {
+      let evaluationId = '1_' + teamId + '_' + request.auth.uid;
+      return /databases/$(database)/documents/evaluations/$(evaluationId);
+    }
+
+    function judgeStage1CounterIncrement(teamId) {
+      let evaluationPath = stage1EvaluationPath(teamId);
+      let nextCount = request.resource.data.stage1EvalCount;
+      return isActiveJudge()
+        && stageAllowed(1)
+        && stageIsOpen(1)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stage1EvalCount'])
+        && nextCount is int
+        && nextCount == resource.data.get('stage1EvalCount', 0) + 1
+        && nextCount <= get(/databases/$(database)/documents/config/judging).data.get('maxStage1Evaluations', 5)
+        && existsAfter(evaluationPath)
+        && getAfter(evaluationPath).data.teamId == teamId
+        && getAfter(evaluationPath).data.judgeId == request.auth.uid
+        && getAfter(evaluationPath).data.stage == 1;
+    }
+
+    function judgeStage1CounterDecrement(teamId) {
+      let evaluationPath = stage1EvaluationPath(teamId);
+      let currentCount = resource.data.get('stage1EvalCount', 0);
+      let nextCount = request.resource.data.stage1EvalCount;
+      return isActiveJudge()
+        && stageAllowed(1)
+        && stageIsOpen(1)
+        && exists(evaluationPath)
+        && get(evaluationPath).data.teamId == teamId
+        && get(evaluationPath).data.judgeId == request.auth.uid
+        && get(evaluationPath).data.stage == 1
+        && !existsAfter(evaluationPath)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stage1EvalCount'])
+        && nextCount is int
+        && nextCount >= 0
+        && nextCount == (currentCount > 0 ? currentCount - 1 : 0);
+    }
+
+    function stage1EvaluationCounterMatches(teamId) {
+      let teamPath = /databases/$(database)/documents/teams/$(teamId);
+      let currentCount = get(teamPath).data.get('stage1EvalCount', 0);
+      let nextCount = getAfter(teamPath).data.get('stage1EvalCount', 0);
+      let maxEvaluations = get(/databases/$(database)/documents/config/judging).data.get('maxStage1Evaluations', 5);
+      return stageIsOpen(1)
+        && get(teamPath).data.get('stage1CheckedIn', false) == true
+        && nextCount == currentCount + 1
+        && nextCount <= maxEvaluations;
+    }
+
+    function stage1EvaluationCounterDecrementMatches(teamId) {
+      let teamPath = /databases/$(database)/documents/teams/$(teamId);
+      let currentCount = get(teamPath).data.get('stage1EvalCount', 0);
+      let nextCount = getAfter(teamPath).data.get('stage1EvalCount', 0);
+      return stageIsOpen(1)
+        && exists(teamPath)
+        && existsAfter(teamPath)
+        && nextCount >= 0
+        && nextCount == (currentCount > 0 ? currentCount - 1 : 0);
+    }
+
+    function scoreInRange(scores, criterionId, maximum) {
+      let score = scores.get(criterionId, -1);
+      return score is number && score >= 0 && score <= maximum;
+    }
+
+    function validEvaluationScores(module, scores, totalScore) {
+      return scores is map
+        && totalScore is number
+        && totalScore >= 0
+        && totalScore <= 100
+        && (
+          (module == 'Theme-Based'
+            && scores.keys().hasAll(['problem-impact', 'technical-architecture', 'functionality-stability', 'ui-ux', 'innovation-originality', 'demo-presentation'])
+            && scores.keys().hasOnly(['problem-impact', 'technical-architecture', 'functionality-stability', 'ui-ux', 'innovation-originality', 'demo-presentation'])
+            && scores.size() == 6
+            && scoreInRange(scores, 'problem-impact', 20)
+            && scoreInRange(scores, 'technical-architecture', 25)
+            && scoreInRange(scores, 'functionality-stability', 15)
+            && scoreInRange(scores, 'ui-ux', 15)
+            && scoreInRange(scores, 'innovation-originality', 10)
+            && scoreInRange(scores, 'demo-presentation', 15)
+            && totalScore == scores.get('problem-impact') + scores.get('technical-architecture') + scores.get('functionality-stability') + scores.get('ui-ux') + scores.get('innovation-originality') + scores.get('demo-presentation'))
+          || (module == 'FYP'
+            && scores.keys().hasAll(['problem-objectives', 'technical-complexity', 'functionality-validation', 'innovation-originality', 'ui-ux', 'demo-defense'])
+            && scores.keys().hasOnly(['problem-objectives', 'technical-complexity', 'functionality-validation', 'innovation-originality', 'ui-ux', 'demo-defense'])
+            && scores.size() == 6
+            && scoreInRange(scores, 'problem-objectives', 15)
+            && scoreInRange(scores, 'technical-complexity', 25)
+            && scoreInRange(scores, 'functionality-validation', 20)
+            && scoreInRange(scores, 'innovation-originality', 10)
+            && scoreInRange(scores, 'ui-ux', 10)
+            && scoreInRange(scores, 'demo-defense', 20)
+            && totalScore == scores.get('problem-objectives') + scores.get('technical-complexity') + scores.get('functionality-validation') + scores.get('innovation-originality') + scores.get('ui-ux') + scores.get('demo-defense'))
+          || (module == 'Games'
+            && scores.keys().hasAll(['gameplay', 'technical-implementation', 'visual-audio', 'level-design', 'controls-ui-ux', 'originality-presentation'])
+            && scores.keys().hasOnly(['gameplay', 'technical-implementation', 'visual-audio', 'level-design', 'controls-ui-ux', 'originality-presentation'])
+            && scores.size() == 6
+            && scoreInRange(scores, 'gameplay', 25)
+            && scoreInRange(scores, 'technical-implementation', 20)
+            && scoreInRange(scores, 'visual-audio', 20)
+            && scoreInRange(scores, 'level-design', 15)
+            && scoreInRange(scores, 'controls-ui-ux', 10)
+            && scoreInRange(scores, 'originality-presentation', 10)
+            && totalScore == scores.get('gameplay') + scores.get('technical-implementation') + scores.get('visual-audio') + scores.get('level-design') + scores.get('controls-ui-ux') + scores.get('originality-presentation'))
+        );
+    }
+
+    function validEvaluation(evaluationId) {
+      let evaluation = request.resource.data;
+      let teamPath = /databases/$(database)/documents/teams/$(evaluation.teamId);
+      let team = get(teamPath).data;
+      let judge = get(/databases/$(database)/documents/judges/$(request.auth.uid)).data;
+      return evaluation.keys().hasAll([
+          'id', 'stage', 'teamId', 'teamNumber', 'module', 'judgeId',
+          'judgeName', 'scores', 'totalScore', 'remarks', 'submittedAt'
+        ])
+        && evaluation.keys().hasOnly([
+          'id', 'stage', 'teamId', 'teamNumber', 'module', 'judgeId',
+          'judgeName', 'scores', 'totalScore', 'remarks', 'submittedAt'
+        ])
+        && evaluationId == (evaluation.stage == 1 ? '1' : '2') + '_' + evaluation.teamId + '_' + request.auth.uid
+        && evaluation.id == evaluationId
+        && evaluation.stage in [1, 2]
+        && evaluation.teamId is string
+        && evaluation.teamNumber == team.teamNumber
+        && evaluation.module == team.module
+        && evaluation.judgeId == request.auth.uid
+        && evaluation.judgeName == judge.fullName
+        && evaluation.remarks is string
+        && evaluation.remarks.size() <= 2000
+        && evaluation.submittedAt is timestamp
+        && validEvaluationScores(evaluation.module, evaluation.scores, evaluation.totalScore);
+    }
+
+    match /admins/{adminId} {
+      allow get: if signedIn() && request.auth.uid == adminId;
+      allow list, create, delete: if false;
+      allow update: if isAdmin()
+        && request.auth.uid == adminId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sessionValidAfter'])
+        && request.resource.data.sessionValidAfter == request.time;
+    }
+
+    match /judges/{judgeId} {
+      allow get: if isAdmin() || (signedIn() && request.auth.uid == judgeId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && validJudgeProfile();
+      allow delete: if isAdmin();
+    }
+
+    match /config/{configId} {
+      allow read: if configId == 'publicEvent'
+        || (configId == 'judging' && (isAdmin() || isActiveJudge()))
+        || (configId == 'rubrics' && (isAdmin() || isActiveJudge()))
+        || (configId == 'event' && isAdmin());
+      allow write: if isAdmin();
+    }
+
+    match /venues/{venueId} {
+      allow read: if isAdmin() || isActiveJudge();
+      allow write: if isAdmin();
+    }
+
+    match /teams/{teamId} {
+      allow read: if isAdmin() || isActiveJudge();
+      allow create, delete: if isAdmin();
+      allow update: if (isAdmin()
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['promotedToStage2', 'stage2Slot', 'stage2CheckedIn', 'stage2CheckedInAt', 'teamNumber', 'tableNumber', 'venueId', 'venueName']))
+        || judgeStage1CounterIncrement(teamId)
+        || judgeStage1CounterDecrement(teamId);
+    }
+
+    match /counters/{counterId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /evaluations/{evaluationId} {
+      allow get, list: if isAdmin()
+        || (isActiveJudge() && resource.data.judgeId == request.auth.uid);
+      allow create: if isActiveJudge()
+        && stageAllowed(request.resource.data.stage)
+        && stageIsOpen(request.resource.data.stage)
+        && exists(/databases/$(database)/documents/teams/$(request.resource.data.teamId))
+        && validEvaluation(evaluationId)
+        && (request.resource.data.stage == 1
+          ? stage1EvaluationCounterMatches(request.resource.data.teamId)
+          : (get(/databases/$(database)/documents/teams/$(request.resource.data.teamId)).data.promotedToStage2 == true
+            && get(/databases/$(database)/documents/teams/$(request.resource.data.teamId)).data.stage2CheckedIn == true));
+      allow update: if false;
+      allow delete: if isActiveJudge()
+        && stageAllowed(resource.data.stage)
+        && stageIsOpen(resource.data.stage)
+        && resource.data.judgeId == request.auth.uid
+        && evaluationId == (resource.data.stage == 1 ? '1' : '2') + '_' + resource.data.teamId + '_' + request.auth.uid
+        && (resource.data.stage == 2 || stage1EvaluationCounterDecrementMatches(resource.data.teamId));
+    }
+  }
+}
