@@ -372,7 +372,7 @@ function listenToCloudData(isJudge) {
   if (cloudListening) return;
   cloudListening = true;
   currentPortalIsJudge = isJudge;
-  const listen = (reference, onValue) => onSnapshot(reference, snapshot => {
+  const listen = (reference, onValue) => onSnapshot(reference, { includeMetadataChanges: true }, snapshot => {
     failedFirebaseListeners.delete(reference.path);
     if (!isJudge) {
       loadedAdminReferences.add(reference);
@@ -3181,6 +3181,9 @@ onAuthStateChanged(auth, async user => {
     currentPortalIsJudge = false;
     adminDataLoaded = false;
     loadedAdminReferences.clear();
+    pendingSnapshots.clear();
+    hasPendingWrites = false;
+    updateSyncStatus();
     render();
   }
 });
