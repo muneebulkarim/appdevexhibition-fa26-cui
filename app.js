@@ -1,5 +1,5 @@
 import { initializeApp, deleteApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
-import { initializeAppCheck, ReCaptchaV3Provider } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app-check.js';
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app-check.js';
 import {
   getFirestore,
   initializeFirestore,
@@ -42,7 +42,7 @@ const firebaseConfig = {
 
 const firebaseApp = initializeApp(firebaseConfig);
 initializeAppCheck(firebaseApp, {
-  provider: new ReCaptchaV3Provider('6LdYnkkuAAAAAAuR1oXFDvXigsUDBtChc5e-KUpl'),
+  provider: new ReCaptchaEnterpriseProvider('6LcUkEkuAAAAACh9NI8SapqdJreoT9ZS881FsX47'),
   isTokenAutoRefreshEnabled: true,
 });
 initializeFirestore(firebaseApp, {
